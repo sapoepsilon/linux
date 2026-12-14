@@ -3682,11 +3682,18 @@ impl SksmComputeGraph {
             return stopped;
         }
         let killed = self.kill_cookie != 0;
+        let restarted = cur_rgen > self.quarantine_rgen;
         quarantine_settled(
             killed,
             killed && was_killed(self.kill_cookie),
-            || self.is_drained(),
-            cur_rgen > self.quarantine_rgen,
+            || self.is_drained() && self.pool_settled(),
+            restarted,
+            stopped,
+        ) && compute_quarantine_pool_settled(
+            self.is_m5,
+            self.pool_used,
+            || self.is_drained() && self.freelist_counters_settled(),
+            restarted,
             stopped,
         )
     }
@@ -3724,16 +3731,15 @@ impl SksmComputeGraph {
         self.map_ranges(vm, false)?;
         /* Then, in `create`'s order, the freelist over the re-seeded pool tables (the previous
          * owner's was handed back with FreeListRelease when the graph was returned, or never
-         * ran anything). G17P encodes and installs it as a fresh graph has it. M5 writes the
-         * control header and the page-pool row as a fresh pool has them, carrying the
-         * firmware-completed counter, as stock re-arms a compute pool for its next owner
-         * (`g17/queue/compute.rs` `Queue::rearm`; `g17/freelist.rs` `ComputePool::write_pages`):
-         * the previous owner's firmware cursors in them no longer describe the re-seeded tables. */
+         * ran anything). Both M5 and G17P write the control header and page-pool row as a fresh
+         * pool has them while carrying over the firmware-completed counter and host submitted
+         * state, as stock re-arms a compute pool for its next owner (`g17/queue/compute.rs`
+         * `Queue::rearm`; `g17/freelist.rs` `ComputePool::write_pages`). */
         let pool = self.layout().pool();
         if self.is_m5 {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         } else {
-            pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         }
         self.fw.sync_and_tlbi_fw();
         /* The record's work slot word goes with each owner change (`set_context`), whether or
@@ -4353,6 +4359,42 @@ impl SksmComputeGraph {
         }
         self.last_target_stamp == 0
             || self.stored_stamp().wrapping_sub(self.last_target_stamp) < 0x8000_0000
+    }
+
+    /// Whether firmware's completed counter (`fl_ctrl + 0x54` on G17P, `+ 0x74` on M5) matches
+    /// the host's submitted counter (`fl_state + 0`), read twice with acquire fences so a torn
+    /// unaligned 8-byte carry cannot pass (stock `ComputePool::counters_settled`,
+    /// g17/freelist.rs:1264-1280).
+    fn freelist_counters_settled(&self) -> bool {
+        let completed_off = if self.is_m5 { 0x74 } else { 0x54 };
+        let read_completed = || -> [u8; 8] {
+            let mut bytes = [0u8; 8];
+            // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `completed_off + 8 <= 0x80`.
+            unsafe {
+                shim::flush_inval_range(self.fl_ctrl.cpu.add(0x40), 64);
+                let ptr = self.fl_ctrl.cpu.add(completed_off);
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = core::ptr::read_volatile(ptr.add(i));
+                }
+            }
+            bytes
+        };
+        // SAFETY: `fl_state` is a 16 KiB coherent DMA page; offset 0 holds the u64 submitted count.
+        let submitted = unsafe {
+            shim::flush_inval_range(self.fl_state.cpu, 64);
+            u64::from_le(core::ptr::read_volatile(self.fl_state.cpu.cast::<u64>()))
+        };
+        core::sync::atomic::fence(Ordering::Acquire);
+        let first = read_completed();
+        core::sync::atomic::fence(Ordering::Acquire);
+        let second = read_completed();
+        core::sync::atomic::fence(Ordering::Acquire);
+        u64::from_le_bytes(first) == submitted && second == first
+    }
+
+    /// Whether this graph's free-list pool is safe for immediate `FreeListRelease` on G17P.
+    fn pool_settled(&self) -> bool {
+        self.is_m5 || !self.pool_used || self.freelist_counters_settled()
     }
 
     /// Firmware consumed every item published on the queue (its done and read cursors).
@@ -7496,7 +7538,7 @@ pub(crate) const fn failed_open_owner(
 /// graph get no successor before that, as a stock queue whose context's kill is unfinished is not
 /// reusable and a recovery does not finish it (`Queue::reusable`, `kill_unfinished`,
 /// g17/queue/compute.rs:2196-2228; `Kill::unfinished`, g17/context.rs:279-310; a restart
-/// between a kill's publication and its acknowledgement does not count, `restarted_since`,
+/// between a kill's publication and its acknowledgment does not count, `restarted_since`,
 /// g17/context.rs:1466-1481). One with no kill goes once its work drained (`drained`), or once a
 /// recovery ran since its quarantine (`restarted`).
 /// Next non-zero free-list generation after firmware consumed `FreeListRelease`, matching stock
@@ -7522,6 +7564,24 @@ pub(crate) fn quarantine_settled(
     } else {
         restarted || drained()
     }
+}
+
+/// Whether a quarantined compute graph's pool may be released (`FreeListRelease`) and recycled
+/// once `quarantine_settled` passes (stock `killed_pool_settled`, g17/queue/compute.rs:166-184).
+///
+/// On G17P (`!is_m5`), `ContextKill` acknowledgment or recovery cancellation can arrive while
+/// firmware still holds internal references to unretired kicks on that pool slot; sending
+/// `FreeListRelease` before `fl_ctrl.completed == fl_state.submitted` crashes RTKit (`FAR=0x8`,
+/// NULL + 8 on the released pool slot). Wait until stamps and pool counters drain, a subsequent
+/// GPU restart completes, or firmware stops.
+pub(crate) fn compute_quarantine_pool_settled(
+    is_m5: bool,
+    pool_used: bool,
+    drained_and_counters: impl FnOnce() -> bool,
+    restarted: bool,
+    stopped: bool,
+) -> bool {
+    is_m5 || !pool_used || stopped || restarted || drained_and_counters()
 }
 
 /// Where a graph the quarantine lets go goes (`quarantine_exit`).
@@ -14124,10 +14184,10 @@ impl Queue {
     ) -> bool {
         let qid = sc.qid;
         let mut kept = false;
-        let mut drained = sc.is_drained();
+        let mut drained = sc.is_drained() && sc.pool_settled();
         if !drained && self.fw.is_healthy() {
             for _ in 0..10000 {
-                if sc.is_drained() {
+                if sc.is_drained() && sc.pool_settled() {
                     drained = true;
                     break;
                 }
@@ -14442,7 +14502,8 @@ impl Queue {
                 self.release_context(
                     comps().any(|g| g.submitted > 0) || rends().any(|g| g.queues_published()),
                     failed,
-                    || comps().all(|g| g.is_drained()) && rends().all(|g| g.is_drained()),
+                    || comps().all(|g| g.is_drained() && g.pool_settled())
+                        && rends().all(|g| g.is_drained()),
                     |fw| {
                         comps().any(|g| fw.channel_ack_pending(&[g.qid], true))
                             || rends().any(|g| fw.channel_ack_pending(&g.qids(), true))
