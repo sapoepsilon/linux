@@ -9120,6 +9120,19 @@ static u8 dcp_dart_dma_bits(struct device_node *np)
 	return clamp_t(u8, fls64(end), 32, 48);
 }
 
+/*
+ * J516c, 27.2: DISP_FE is the leaf, while the two retention words still
+ * belong to DISP_CPU.
+ */
+static const struct dcp_s2r_layout dcp_s2r_t6031 = {
+	.disp_cpu = 0x2a0,
+	.disp_fe = 0x298,
+	.disp_sys = 0x200,
+	.ret_ff = 0xa1c,
+	.ret_mem = 0xa40,
+	.fe_first = true,
+};
+
 static void dcp_apply_dt_profile(struct apple_dcp *dcp)
 {
 	struct device_node *np = dcp->dev->of_node;
@@ -9130,6 +9143,14 @@ static void dcp_apply_dt_profile(struct apple_dcp *dcp)
 
 	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
 		return;
+
+	if (of_device_is_compatible(np, "apple,t6031-dcp") &&
+	    of_machine_is_compatible("apple,j516c") &&
+	    dcp->v27_methods && dcp->v27_methods == iomfb_v27_methods("27.2.0") &&
+	    of_property_present(np, "apple,display-power")) {
+		dcp->hw.s2r_layout = &dcp_s2r_t6031;
+		dcp->hw.v27_early_stop = true;
+	}
 
 	/* iBoot can leave the ASC running without negotiating RTKit. */
 	if (dcp->hw.iboot_handoff &&
@@ -11194,12 +11215,18 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			return ret;
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
+	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") &&
+	    !dcp->external) {
 		if (!dcp->hw.firmware_dma_bits)
 			dcp->hw.firmware_dma_bits = 41;
 		dcp->hw.num_dptx_ports = 2;
 		dcp->hw.fw_14_7_endpoints = false;
 		dcp->hw.adopt_live_session = false;
+		if (of_property_present(dev->of_node, "apple,ext-idle-power")) {
+			ret = dcp_ext272_init_native(dcp);
+			if (ret)
+				return ret;
+		}
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
