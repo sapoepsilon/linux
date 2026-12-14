@@ -5961,6 +5961,10 @@ static const struct of_device_id apple_acio_match[] = {
 		.data = &apple_cio_t6030_hw,
 	},
 	{
+		.compatible = "apple,t6031-usb4-acio",
+		.data = &apple_cio_t6030_hw,
+	},
+	{
 		.compatible = "apple,t8112-usb4-acio",
 		.data = &apple_cio_t8112_hw,
 	},

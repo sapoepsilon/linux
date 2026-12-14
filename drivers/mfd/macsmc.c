@@ -1912,6 +1912,8 @@ static int apple_smc_sleep_saved_check(void *data)
 	return apple_smc_saved_drain(smc);
 }
 
+static int apple_smc_sleep_gpios_low(struct apple_smc *smc);
+
 static int apple_smc_sleep_late_notice(void *data, u64 *sent, u64 *ack)
 {
 	struct apple_smc *smc = data;
@@ -1932,7 +1934,20 @@ static int apple_smc_sleep_late_notice(void *data, u64 *sent, u64 *ack)
 		if (ret)
 			goto out;
 	}
-	apple_smc_sleep_wait(answered, p->pmvc_to_slpa_us);
+	if (smc->sleep_low_pin_count) {
+		u64 gpio_at;
+
+		step = "sleep-low-pins";
+		asked = __arch_counter_get_cntpct();
+		ret = apple_smc_sleep_gpios_low(smc);
+		if (ret)
+			goto out;
+		gpio_at = __arch_counter_get_cntpct();
+		apple_smc_sleep_wait(answered, p->pmvc_to_slpa_us);
+		apple_smc_sleep_wait(gpio_at, 310000);
+	} else {
+		apple_smc_sleep_wait(answered, p->pmvc_to_slpa_us);
+	}
 	step = "MBSE = slpa";
 	asked = __arch_counter_get_cntpct();
 	ret = apple_smc_saved_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
@@ -2147,6 +2162,12 @@ static int apple_smc_prepare_policy(struct apple_smc *smc)
 	if (ret)
 		return ret;
 	smc->sleep_pmvc_at = __arch_counter_get_cntpct();
+	if (smc->sleep_wake_type && smc->has_wktp) {
+		smc->wake_silent = true;
+		ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), SMC_WKTP_SLEEP);
+		if (ret)
+			return ret;
+	}
 	return apple_sleep_smc_register_saved(smc->dev, &apple_smc_saved_ops, smc);
 }
 
