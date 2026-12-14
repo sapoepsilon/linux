@@ -44,6 +44,7 @@
 #include <linux/ratelimit.h>
 #include <linux/rcupdate.h>
 #include <linux/reset.h>
+#include <linux/soc/apple/chosen.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/dart-sleep.h>
@@ -363,6 +364,25 @@ static const struct hw_info t602x_hw = {
 	.max_rid2sid		= 512,
 };
 
+/*
+ * The J516c GP host uses the T602x port layout. Its DARTs lose the
+ * port clocks across system sleep. Restore them from the port restart
+ * path, after RID routing and before LTSSM. Leave the reference buffer
+ * policy at the T602x setting.
+ */
+static const struct hw_info t6031_hw = {
+	.phy_lane_ctl		= 0,
+	.port_msiaddr		= PORT_T602X_MSIADDR,
+	.port_msiaddr_hi	= PORT_T602X_MSIADDR_HI,
+	.port_refclk		= 0,
+	.port_perst		= PORT_T602X_PERST,
+	.port_rid2sid		= PORT_T602X_RID2SID,
+	.port_msimap		= PORT_T602X_MSIMAP,
+	.max_rid2sid		= 512,
+	.s2r_noirq		= true,
+	.host_resumes_dart	= true,
+};
+
 static const struct hw_info t6030_hw = {
 	.phy_lane_ctl		= 0,
 	.port_msiaddr		= PORT_T602X_MSIADDR,
@@ -644,8 +664,29 @@ struct apple_pcie_pd {
 
 struct apple_radio_sleep;
 
+/* Only the T6031 (J516c) GP controller uses this noirq DMA fence. */
+struct apple_t6031_fn {
+	struct pci_dev *pdev;
+	u16 command;
+	bool attempted;
+};
+
+struct apple_t6031_dma {
+	struct apple_pcie_port *port[2];
+	struct apple_t6031_fn fn[3];
+	bool held, invalid;
+};
+
+struct apple_t6031_links {
+	struct pci_dev *fn[2];
+	unsigned int held, seen;
+	bool invalid;
+};
 
 struct apple_pcie {
+	struct pci_dev		*radio_d3;
+	struct apple_t6031_links links;
+	struct apple_t6031_dma	dma;
 	struct mutex		lock;
 	struct device		*dev;
 	bool			t8122_native;
@@ -7264,6 +7305,22 @@ static int apple_pcie_host_init(struct platform_device *pdev, struct pci_host_br
 	return ret;
 }
 
+/* Old trees and unqualified firmware retain the ordinary GP profile. */
+static bool apple_pcie_t6031_sleep(struct device_node *np)
+{
+	struct device_node *sleep __free(device_node) = NULL;
+	const char *fw;
+
+	if (!IS_REACHABLE(CONFIG_APPLE_DART) ||
+	    !of_device_is_compatible(np, "apple,t6031-pcie") ||
+	    !of_machine_is_compatible("apple,j516c") ||
+	    aurora_chosen_read_string(of_chosen, "os-fw-version", &fw) || strcmp(fw, "27.2"))
+		return false;
+
+	sleep = of_find_compatible_node(NULL, NULL, "apple,t6031-sleep");
+	return of_device_is_available(sleep);
+}
+
 static int apple_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -7280,6 +7337,8 @@ static int apple_pcie_probe(struct platform_device *pdev)
 	hw = of_device_get_match_data(dev);
 	if (!hw)
 		return -ENODEV;
+	if (hw == &t602x_hw && apple_pcie_t6031_sleep(dev->of_node))
+		hw = &t6031_hw;
 
 	/*
 	 * A tunneled PCIe-C port has no host GPIO for PERST#: the tunnel
@@ -8119,6 +8178,7 @@ int apple_pcie_tunnel_prepare(struct device *dev, struct device_node *tunnel)
 	/* Keep the previous fallback on unqualified M3-family machines. */
 	if (pcie->hw == &t8122_pciec_hw &&
 	    !of_machine_is_compatible("apple,t6030") &&
+	    !of_machine_is_compatible("apple,t6031") &&
 	    of_device_is_compatible(dev->of_node, "apple,t8103-pciec"))
 		pcie->hw = &t8103_pciec_hw;
 	pcie->kernel_init = kernel_init;
@@ -8642,6 +8702,488 @@ static int apple_pcie_check_adopted_s2idle(struct apple_pcie *pcie)
 	return error;
 }
 
+/*
+ * A DART resumed ahead of an unclocked port cannot touch its registers.
+ * Check the links the host actually acquired, including the SD port.
+ * Neither a missing dependency nor an empty port list can be treated as
+ * permission to power off the host.
+ */
+static bool apple_pcie_t6031_darts_ready(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	if (list_empty(&pcie->ports))
+		return false;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!port->cold_dart || !apple_dart_is_host_resumed(port->cold_dart))
+			return false;
+	}
+
+	return true;
+}
+
+static bool apple_pcie_hib_port_wakeup_armed(struct apple_pcie *pcie,
+					     struct apple_pcie_port *port);
+
+static bool apple_t6031_link_ready(struct apple_pcie_port *port)
+{
+	u32 link;
+
+	if (!port || !port->base || READ_ONCE(port->link_failed))
+		return false;
+	link = apple_pcie_port_readl(port, PORT_LINKSTS);
+	return (link & (PORT_LINKSTS_UP | PORT_LINKSTS_BUSY)) == PORT_LINKSTS_UP;
+}
+
+struct apple_t6031_save {
+	unsigned int mask;
+	int error;
+};
+
+static bool apple_t6031_in_d0(struct pci_dev *pdev)
+{
+	u16 pm;
+
+	return pdev->pm_cap && !pci_dev_is_disconnected(pdev) &&
+	       !pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pm) &&
+	       !(pm & PCI_PM_CTRL_STATE_MASK);
+}
+
+/* Only these three direct functions have a tested driver suspend path. */
+static int apple_t6031_index(struct pci_dev *pdev)
+{
+	struct pci_dev *rp = pdev->bus->self;
+	static const struct {
+		u16 vendor, device;
+		const char *name;
+	} known[] = {
+		{ 0x14e4, 0x4434, "brcmfmac" },
+		{ 0x14e4, 0x5f72, "hci_bcm4377" },
+		{ 0x17a0, 0x9755, "sdhci-pci" },
+	};
+	unsigned int slot, idx;
+
+	if (!rp || !pci_is_root_bus(rp->bus) || PCI_FUNC(rp->devfn) ||
+	    rp->vendor != 0x106b || rp->device != 0x100c || PCI_SLOT(pdev->devfn) ||
+	    !pci_is_pcie(pdev) || pci_is_bridge(pdev) || !pdev->driver)
+		return -ENODEV;
+	slot = PCI_SLOT(rp->devfn);
+	if (slot > 1 || PCI_FUNC(pdev->devfn) > (slot ? 0 : 1))
+		return -ENODEV;
+	idx = slot ? 2 : PCI_FUNC(pdev->devfn);
+	if (pdev->vendor != known[idx].vendor || pdev->device != known[idx].device ||
+	    strcmp(pdev->driver->name, known[idx].name))
+		return -ENODEV;
+	return idx;
+}
+
+/* A PCIe MSI wake requires live DMA. Never fence a running in-band radio. */
+static struct apple_pcie *apple_t6031_radio_host(struct device *dev)
+{
+	struct pci_host_bridge *host;
+	struct apple_pcie *pcie;
+	struct pci_dev *pdev;
+
+	if (!dev || !dev_is_pci(dev))
+		return NULL;
+	pdev = to_pci_dev(dev);
+	if (pdev->vendor != 0x14e4 || pdev->device != 0x4434)
+		return NULL;
+	host = pci_find_host_bridge(pdev->bus);
+	if (!host || !host->dev.parent || host->dev.parent->driver != &apple_pcie_driver.driver)
+		return NULL;
+	pcie = pci_host_bridge_priv(host);
+	if (pcie->hw != &t6031_hw || apple_t6031_index(pdev) != 0)
+		return NULL;
+	return pcie;
+}
+
+bool apple_t6031_radio_needs_d3(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_t6031_radio_host(dev);
+
+	return pcie && pm_suspend_via_firmware();
+}
+EXPORT_SYMBOL_GPL(apple_t6031_radio_needs_d3);
+
+/* Called by the endpoint only after D3 acknowledgment and IRQ quiesce. */
+void apple_t6031_radio_d3_ack(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_t6031_radio_host(dev);
+
+	if (!pcie || !apple_t6031_radio_needs_d3(dev) || pcie->radio_d3)
+		return;
+	pcie->radio_d3 = pci_dev_get(to_pci_dev(dev));
+	dev_dbg(dev, "T6031 radio D3 acknowledged\n");
+}
+EXPORT_SYMBOL_GPL(apple_t6031_radio_d3_ack);
+
+/*
+ * PCI core can put a function in D3hot during its noirq callback, taking
+ * the link away before its host can fence DMA. Save after driver suspend
+ * so the bus leaves it in D0. PCI core restores this on every unwind.
+ */
+static int apple_t6031_save_d0(struct pci_dev *pdev, void *arg)
+{
+	struct apple_t6031_save *save = arg;
+	struct pci_dev *rp = pdev->bus->self;
+	int idx;
+
+	if (!rp)
+		return 0;
+	idx = apple_t6031_index(pdev);
+	save->error = -EBUSY;
+	if (idx < 0 || save->mask & BIT(idx) || pdev->current_state != PCI_D0 ||
+	    rp->current_state != PCI_D0)
+		goto reject;
+#ifdef CONFIG_PM_SLEEP
+	if (!pdev->dev.power.is_late_suspended || !rp->dev.power.is_late_suspended)
+		goto reject;
+#endif
+	if (!apple_t6031_in_d0(rp) || !apple_t6031_in_d0(pdev))
+		goto reject;
+	if (!pdev->state_saved) {
+		save->error = pci_save_state(pdev);
+		if (save->error)
+			goto reject;
+	}
+	save->mask |= BIT(idx);
+	save->error = 0;
+	return 0;
+reject:
+	pci_warn(pdev, "T6031 PCI save refused, state=%d parent=%d error=%d\n",
+		 pdev->current_state, rp->current_state, save->error);
+	return save->error;
+}
+
+/*
+ * Only function zero owns each link. pci_walk_bus() holds pci_bus_sem,
+ * so retain references and take the ASPM locks after the walk returns.
+ */
+static int apple_t6031_get_links(struct pci_dev *pdev, void *arg)
+{
+	struct apple_t6031_links *links = arg;
+	struct pci_dev *rp = pdev->bus->self;
+	int idx;
+
+	if (!rp)
+		return 0;
+	idx = apple_t6031_index(pdev);
+	if (idx < 0 || links->seen & BIT(idx) || pdev->current_state != PCI_D0 ||
+	    rp->current_state != PCI_D0 || pci_dev_is_disconnected(pdev) ||
+	    pci_dev_is_disconnected(rp))
+		goto bad;
+#ifdef CONFIG_PM_SLEEP
+	if (!pdev->dev.power.is_late_suspended || !rp->dev.power.is_late_suspended)
+		goto bad;
+#endif
+	if (!PCI_FUNC(pdev->devfn))
+		links->fn[idx == 2] = pci_dev_get(pdev);
+	links->seen |= BIT(idx);
+	return 0;
+bad:
+	links->invalid = true;
+	return -EBUSY;
+}
+
+static void apple_t6031_put_links(struct apple_pcie *pcie)
+{
+	struct apple_t6031_links *links = &pcie->links;
+	int i;
+
+	for (i = ARRAY_SIZE(links->fn) - 1; i >= 0; i--) {
+		if (links->held & BIT(i))
+			pcie_aspm_sleep_restore(links->fn[i], PCIE_LINK_STATE_L1);
+		pci_dev_put(links->fn[i]);
+	}
+	memset(links, 0, sizeof(*links));
+}
+
+/*
+ * Disabling just the L1 substates leaves LINKSTS busy on both J516c
+ * ports. Suppress L1 until PCI has restored its configuration. Leave
+ * the link clock policy and the user's ASPM policy alone.
+ */
+static int apple_t6031_hold_links(struct apple_pcie *pcie, struct pci_bus *bus)
+{
+	struct apple_t6031_links *links = &pcie->links;
+	struct apple_pcie_port *port;
+	unsigned int i;
+	int ret;
+
+	pci_walk_bus(bus, apple_t6031_get_links, links);
+	if (links->invalid || links->seen != GENMASK(2, 0))
+		return -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(links->fn); i++) {
+		ret = pcie_aspm_sleep_disable(links->fn[i], PCIE_LINK_STATE_L1);
+		if (ret)
+			return ret;
+		links->held |= BIT(i);
+	}
+	list_for_each_entry(port, &pcie->ports, entry) {
+		u32 link;
+
+		if (!port->base || READ_ONCE(port->link_failed))
+			return -ENOLINK;
+		ret = read_poll_timeout(apple_pcie_port_readl, link,
+					(link & (PORT_LINKSTS_BUSY | PORT_LINKSTS_UP)) ==
+					PORT_LINKSTS_UP, 10, 5000, false, port, PORT_LINKSTS);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int apple_pcie_suspend_late(struct device *dev)
+{
+	struct apple_pcie *pcie = apple_pcie_lookup(dev);
+	struct apple_t6031_save save = {};
+	struct pci_host_bridge *bridge;
+	struct apple_pcie_port *port;
+	int ret;
+
+	if (!pcie || pcie->hw != &t6031_hw)
+		return 0;
+	if (pcie->links.seen)
+		return -EBUSY;
+	if (!pm_suspend_via_firmware())
+		return 0;
+	bridge = pci_host_bridge_from_priv(pcie);
+	if (!bridge->bus || !apple_pcie_t6031_darts_ready(pcie))
+		return -ENODEV;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (apple_pcie_hib_port_wakeup_armed(pcie, port))
+			return -EBUSY;
+	}
+	if (!pcie->radio_d3) {
+		dev_warn(dev, "T6031 radio D3 missing, keeping DMA live\n");
+		return -EBUSY;
+	}
+	ret = apple_t6031_hold_links(pcie, bridge->bus);
+	if (ret)
+		goto fail;
+	if (pcie->links.fn[0] != pcie->radio_d3) {
+		ret = -ESTALE;
+		goto fail;
+	}
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!apple_t6031_link_ready(port)) {
+			ret = -ENOLINK;
+			goto fail;
+		}
+	}
+	pci_walk_bus(bridge->bus, apple_t6031_save_d0, &save);
+	if (!save.error && save.mask == GENMASK(2, 0))
+		return 0;
+	ret = save.error ?: -ENODEV;
+fail:
+	apple_t6031_put_links(pcie);
+	return ret;
+}
+
+static int apple_t6031_collect(struct pci_dev *pdev, void *data)
+{
+	struct apple_t6031_dma *dma = data;
+	struct pci_dev *root = pdev->bus->self;
+	struct apple_t6031_fn *fn;
+	int idx;
+
+	if (!root)
+		return 0;
+	idx = apple_t6031_index(pdev);
+	if (idx < 0 || !pdev->state_saved || pdev->current_state == PCI_D3cold ||
+	    root->current_state == PCI_D3cold || !apple_t6031_link_ready(dma->port[idx == 2]))
+		goto bad;
+#ifdef CONFIG_PM_SLEEP
+	if (!pdev->dev.power.is_noirq_suspended || !root->dev.power.is_noirq_suspended)
+		goto bad;
+#endif
+	if (!apple_t6031_in_d0(root) || !apple_t6031_in_d0(pdev))
+		goto bad;
+	fn = &dma->fn[idx];
+	if (fn->pdev)
+		goto bad;
+	fn->pdev = pci_dev_get(pdev);
+	return 0;
+
+bad:
+	dma->invalid = true;
+	pci_warn(pdev, "T6031 DMA handoff unavailable, state=%d saved=%u\n",
+		 pdev->current_state, pdev->state_saved);
+	return -EBUSY;
+}
+
+static int apple_t6031_command(struct apple_t6031_fn *fn, u16 *cmd)
+{
+	if (pci_read_config_word(fn->pdev, PCI_COMMAND, cmd) || *cmd == U16_MAX)
+		return -EIO;
+	return 0;
+}
+
+static int apple_t6031_pending(struct pci_dev *pdev)
+{
+	u16 status;
+
+	if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) || status == U16_MAX)
+		return -EIO;
+	return status & PCI_EXP_DEVSTA_TRPND ? -EBUSY : 0;
+}
+
+/* A failed suspend callback will not get a resume callback. Undo it here too. */
+static int apple_t6031_dma_release(struct apple_pcie *pcie, bool cold)
+{
+	struct apple_t6031_dma *dma = &pcie->dma;
+	int i, ret = 0;
+
+	for (i = ARRAY_SIZE(dma->fn) - 1; i >= 0; i--) {
+		struct apple_t6031_fn *fn = &dma->fn[i];
+		struct apple_pcie_port *port = dma->port[i == 2];
+		u16 now;
+
+		if (!fn->pdev)
+			continue;
+		/* On a real wake PCI core owns the saved command, after DART restore. */
+		if (cold) {
+			if (!apple_t6031_link_ready(port) ||
+			    apple_dart_host_wait_idle(port->cold_dart))
+				goto failed;
+			continue;
+		}
+		if (!fn->attempted)
+			continue;
+		if (!apple_t6031_link_ready(port) || apple_t6031_command(fn, &now))
+			goto failed;
+		if (now == fn->command) {
+			if (dma->held)
+				ret = -EUCLEAN;
+			continue;
+		}
+		if (now != (fn->command & ~PCI_COMMAND_MASTER) ||
+		    pci_write_config_word(fn->pdev, PCI_COMMAND, fn->command) ||
+		    apple_t6031_command(fn, &now) || now != fn->command)
+			goto failed;
+		continue;
+
+failed:
+		pci_err(fn->pdev, "T6031 DMA restore failed, disconnecting function\n");
+		pci_dev_set_disconnected(fn->pdev, NULL);
+		ret = -EIO;
+	}
+	for (i = 0; i < ARRAY_SIZE(dma->fn); i++)
+		pci_dev_put(dma->fn[i].pdev);
+	memset(dma, 0, sizeof(*dma));
+	return ret;
+}
+
+/* Parent clocks are held. Check the exact function set before changing any command. */
+static int apple_t6031_dma_begin(struct apple_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct apple_t6031_dma *dma = &pcie->dma;
+	struct apple_pcie_port *port;
+	unsigned int i, changed = 0;
+	int ret = -EBUSY;
+
+	if (!bridge->bus || dma->held || pcie->links.held != GENMASK(1, 0))
+		return -EBUSY;
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (port->idx >= ARRAY_SIZE(dma->port) || dma->port[port->idx] ||
+		    !apple_t6031_link_ready(port) || !port->cold_dart ||
+		    !apple_dart_is_host_resumed(port->cold_dart) ||
+		    apple_pcie_hib_port_wakeup_armed(pcie, port))
+			goto abort;
+		dma->port[port->idx] = port;
+	}
+	if (!dma->port[0] || !dma->port[1] ||
+	    dma->port[0]->cold_dart == dma->port[1]->cold_dart)
+		goto abort;
+	pci_walk_bus(bridge->bus, apple_t6031_collect, dma);
+	if (dma->invalid)
+		goto abort;
+	for (i = 0; i < ARRAY_SIZE(dma->fn); i++) {
+		struct apple_t6031_fn *fn = &dma->fn[i];
+
+		if (!fn->pdev || apple_t6031_command(fn, &fn->command) ||
+		    apple_t6031_pending(fn->pdev))
+			goto abort;
+	}
+	for (i = 0; i < ARRAY_SIZE(dma->port); i++) {
+		ret = apple_dart_host_wait_idle(dma->port[i]->cold_dart);
+		if (ret)
+			goto abort;
+	}
+	if (pcie->radio_d3 != dma->fn[0].pdev) {
+		ret = -ESTALE;
+		goto abort;
+	}
+
+	/* Keep the PCI core's pre-suspend command intact for cold restoration. */
+	for (i = 0; i < ARRAY_SIZE(dma->fn); i++) {
+		struct apple_t6031_fn *fn = &dma->fn[i];
+		u16 now, held = fn->command & ~PCI_COMMAND_MASTER;
+
+		ret = -EIO;
+		if (apple_t6031_command(fn, &now) || now != fn->command)
+			goto abort;
+		if (now != held) {
+			/* Even an unsuccessful write may have reached the endpoint. */
+			fn->attempted = true;
+			if (pci_write_config_word(fn->pdev, PCI_COMMAND, held))
+				goto abort;
+			changed |= BIT(i);
+		}
+		if (apple_t6031_command(fn, &now) || now != held)
+			goto abort;
+	}
+
+	/* First fence every requester, then wait for the final transactions. */
+	for (i = 0; i < ARRAY_SIZE(dma->fn); i++) {
+		struct apple_t6031_fn *fn = &dma->fn[i];
+		u16 now;
+
+		ret = -EBUSY;
+		if (!pci_wait_for_pending_transaction(fn->pdev) ||
+		    apple_t6031_pending(fn->pdev) || apple_t6031_command(fn, &now) ||
+		    now != (fn->command & ~PCI_COMMAND_MASTER))
+			goto abort;
+	}
+	for (i = 0; i < ARRAY_SIZE(dma->port); i++) {
+		port = dma->port[i];
+		ret = -ENOLINK;
+		if (!apple_t6031_link_ready(port))
+			goto abort;
+		ret = apple_dart_host_wait_idle(port->cold_dart);
+		if (ret)
+			goto abort;
+	}
+	dma->held = true;
+	dev_dbg(pcie->dev, "T6031 DMA fenced changed=%#x\n", changed);
+	return 0;
+abort:
+	dev_warn(pcie->dev, "T6031 DMA handoff declined: %d\n", ret);
+	return apple_t6031_dma_release(pcie, false) ?: ret;
+}
+
+static int apple_t6031_dma_cold_resume(struct apple_pcie *pcie)
+{
+	struct apple_pcie_port *port;
+
+	/*
+	 * A link which stayed up skipped port_start(). The DART supplier
+	 * has still gated its own commands for a firmware return.
+	 */
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (port->hib_retrained)
+			continue;
+		if (!apple_t6031_link_ready(port) || apple_dart_host_resume(port->cold_dart)) {
+			WRITE_ONCE(port->link_failed, true);
+			port->sleep_clock_failed = true;
+		}
+	}
+	return apple_t6031_dma_release(pcie, true);
+}
+
 static int apple_pcie_suspend_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
@@ -8719,6 +9261,20 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 	if (!pcie->hw->tunneled) {
 		bool s2r_reinit = apple_pcie_s2r_reinit(pcie) && pm_suspend_via_firmware();
 
+		if (pcie->hw == &t6031_hw && pm_suspend_via_firmware()) {
+			int ret;
+
+			if (!s2r_reinit || !apple_pcie_t6031_darts_ready(pcie))
+				return -EBUSY;
+			ret = apple_pcie_hold_domains(pcie);
+			if (ret)
+				return ret;
+			ret = apple_t6031_dma_begin(pcie);
+			if (ret) {
+				apple_pcie_release_domains(pcie);
+				return ret;
+			}
+		}
 		if (s2r_reinit) {
 			apple_pcie_hib_save(pcie);
 			apple_pcie_hib_arm_commit_pwren(pcie);
@@ -9251,6 +9807,17 @@ static int apple_pcie_resume_noirq(struct device *dev)
 	struct apple_pcie_port *port;
 	int ret;
 
+	/*
+	 * Abort and retained-power wake need the original command before
+	 * releasing the host domains. PCI may skip D0 function restore.
+	 */
+	if (pcie->dma.held && !pm_resume_via_firmware()) {
+		ret = apple_t6031_dma_release(pcie, false);
+		if (ret) {
+			apple_pcie_release_domains(pcie);
+			return ret;
+		}
+	}
 	/* The domain's hold for the sleep ends first, whatever follows. */
 	apple_pcie_release_domains(pcie);
 	apple_pcie_disconnect_failed_t8122_ports(pcie);
@@ -9330,6 +9897,8 @@ static int apple_pcie_resume_noirq(struct device *dev)
 							     !pcie->hw->s2r_noirq);
 				if (pcie->hw->s2r_noirq)
 					apple_pcie_hib_ports_up_noirq(pcie);
+				if (pcie->dma.held)
+					return apple_t6031_dma_cold_resume(pcie);
 			} else {
 				/* Refused before commit: registers are intact. */
 				pcie->hib_saved = false;
@@ -10692,7 +11261,8 @@ static int apple_pcie_hib_dev_wakeup_check(struct pci_dev *pdev, void *data)
 	 */
 	if (pdev->driver && !strcmp(pdev->driver->name, "brcmfmac") &&
 	    (!of_property_read_bool(pdev->dev.of_node, "wakeup-source") ||
-	     !apple_sleep_radio_wake_relayed()))
+	     !apple_sleep_radio_wake_relayed() ||
+	     apple_t6031_radio_needs_d3(&pdev->dev)))
 		return 0;
 
 	*wake = true;
@@ -11460,6 +12030,8 @@ static int apple_pcie_prepare(struct device *dev)
 			return ret;
 		}
 	}
+	if (pcie && pcie->hw == &t6031_hw && (pcie->radio_d3 || pcie->links.seen))
+		return -EBUSY;
 	ret = apple_radio_prepare(dev);
 	if (ret)
 		return ret;
@@ -11515,6 +12087,12 @@ static void apple_pcie_complete(struct device *dev)
 		pcie->hib_l1ss_held = false;
 		apple_pcie_l1ss_release(pcie);
 	}
+	if (pcie && pcie->links.seen)
+		apple_t6031_put_links(pcie);
+	if (pcie && pcie->hw == &t6031_hw) {
+		pci_dev_put(pcie->radio_d3);
+		pcie->radio_d3 = NULL;
+	}
 	apple_radio_complete(dev);
 }
 
@@ -11522,6 +12100,7 @@ static const struct dev_pm_ops apple_pcie_pm_ops = {
 	.prepare = apple_pcie_prepare,
 	.complete = apple_pcie_complete,
 	.suspend = apple_pcie_suspend,
+	.suspend_late = apple_pcie_suspend_late,
 	.suspend_noirq = apple_pcie_suspend_noirq,
 	.resume_noirq = apple_pcie_resume_noirq,
 	.resume = apple_pcie_resume,

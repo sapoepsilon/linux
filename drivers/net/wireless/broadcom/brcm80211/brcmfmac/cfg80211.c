@@ -10,6 +10,7 @@
 #include <linux/etherdevice.h>
 #include <linux/inetdevice.h>
 #include <linux/module.h>
+#include <linux/soc/apple/radio-sleep.h>
 #include <linux/suspend.h>
 #include <linux/vmalloc.h>
 #include <net/cfg80211.h>
@@ -5967,9 +5968,10 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	 */
 	if (wowl && cfg->pub->bus_if->wowl_s2idle_only &&
 	    !cfg->pub->bus_if->wowl_deep_relay &&
-	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
+	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	     apple_t6031_radio_needs_d3(cfg->pub->bus_if->dev))) {
 		bphy_info_once(cfg->pub,
-			       "WoWLAN wakes only from suspend-to-idle here, sleeping without it\n");
+			       "In-band WoWLAN unavailable for this sleep, leaving the network\n");
 		cfg->scan_status = 0;
 		return 1;
 	}

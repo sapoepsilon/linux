@@ -9424,6 +9424,29 @@ int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us)
 }
 EXPORT_SYMBOL_GPL(apple_dart_wait_drained);
 
+/*
+ * The host has kept the port clock running and owns the downstream bus
+ * master fence. A command gate alone does not drain outstanding DMA.
+ */
+int apple_dart_host_wait_idle(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+	int ret, state;
+
+	if (!dart || !dart->host_resumes || dart->hw->type != DART_T8110 ||
+	    !READ_ONCE(dart->iommu.ready) || !pm_runtime_active(dev) ||
+	    READ_ONCE(dart->commands_gated))
+		return -ENODEV;
+	if (apple_dart_fault_pending(dart))
+		return -EIO;
+	ret = read_poll_timeout_atomic(apple_dart_drained, state, state != -EBUSY, 1,
+				       DART_T8110_IDLE_TIMEOUT_US, false, dart);
+	if (ret || state)
+		return ret ?: state;
+	return apple_dart_fault_pending(dart) ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(apple_dart_host_wait_idle);
+
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 /* The internal display DART of a DCP consumer (its firmware or display stream). */
 static struct apple_dart *apple_dart_dcp_consumer(struct device *dev)

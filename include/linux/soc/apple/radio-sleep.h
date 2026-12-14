@@ -8,6 +8,19 @@
 
 struct device;
 
+/* J516c host and radio negotiate a DMA stop before link power loss. */
+#if IS_REACHABLE(CONFIG_PCIE_APPLE)
+bool apple_t6031_radio_needs_d3(struct device *dev);
+void apple_t6031_radio_d3_ack(struct device *dev);
+#else
+static inline bool apple_t6031_radio_needs_d3(struct device *dev)
+{
+	return false;
+}
+
+static inline void apple_t6031_radio_d3_ack(struct device *dev) { }
+#endif
+
 /* Endpoint hooks are no-ops outside an exact active managed J713 transaction. */
 #if IS_REACHABLE(CONFIG_PCIE_APPLE)
 bool apple_radio_sleep_owned(struct device *dev);

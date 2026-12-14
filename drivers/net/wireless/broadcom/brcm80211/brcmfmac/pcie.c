@@ -1160,7 +1160,7 @@ static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo, u32 da
 		brcmf_dbg(PCIE, "D2H_MB_DATA: DEEP SLEEP EXIT\n");
 	if (data & BRCMF_D2H_DEV_D3_ACK) {
 		brcmf_dbg(PCIE, "D2H_MB_DATA: D3 ACK\n");
-		devinfo->mbdata_completed = true;
+		WRITE_ONCE(devinfo->mbdata_completed, true);
 		wake_up(&devinfo->mbdata_resp_wait);
 	}
 	if (data & BRCMF_D2H_DEV_FWHALT) {
@@ -3830,6 +3830,10 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	if (bus->dark_held)
 		return 0;
 
+	/* The J516c host cannot fence DMA while WoWLAN still uses MSI. */
+	if (apple_t6031_radio_needs_d3(dev) && devinfo->wowl_enabled &&
+	    !bus->wowl_deep_relay)
+		return -EBUSY;
 	if (devinfo->wowl_irq && devinfo->wowl_enabled &&
 	    !device_may_wakeup(dev))
 		return -EINVAL;
@@ -3884,16 +3888,18 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	if (devinfo->wowl_deep)
 		dev_info(dev, "WoWLAN armed for a firmware sleep: the platform relays the wake\n");
 
-	if (devinfo->fwseed && pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+	if (devinfo->fwseed && pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    !apple_t6031_radio_needs_d3(dev))
 		return brcmf_pcie_s2idle_sleep(dev);
 
-	devinfo->mbdata_completed = false;
-	brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
-
-	wait_event_timeout(devinfo->mbdata_resp_wait, devinfo->mbdata_completed,
-			   BRCMF_PCIE_MBDATA_TIMEOUT);
-	if (!devinfo->mbdata_completed) {
-		brcmf_err(bus, "Timeout on response for entering D3 substate\n");
+	WRITE_ONCE(devinfo->mbdata_completed, false);
+	ret = brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
+	if (!ret)
+		wait_event_timeout(devinfo->mbdata_resp_wait,
+				   READ_ONCE(devinfo->mbdata_completed),
+				   BRCMF_PCIE_MBDATA_TIMEOUT);
+	if (ret || !READ_ONCE(devinfo->mbdata_completed)) {
+		brcmf_err(bus, "D3 mailbox failed: %d\n", ret ?: -ETIMEDOUT);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_resume(bus->drvr);
 		brcmf_pcie_fwcon_timer(devinfo, true);
@@ -3907,6 +3913,8 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	if (devinfo->irq_allocated)
 		synchronize_irq(devinfo->pdev->irq);
 	brcmf_pcie_intr_disable(devinfo);
+	if (apple_t6031_radio_needs_d3(dev))
+		apple_t6031_radio_d3_ack(dev);
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
 		brcmf_pcie_pm_leave_D3(dev);
@@ -4020,6 +4028,8 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_resume(bus->drvr);
 		brcmf_pcie_fwcon_timer(devinfo, true);
+		if (apple_t6031_radio_needs_d3(dev))
+			dev_info(dev, "J516c radio D0 informed, firmware retained\n");
 		brcmf_pcie_wowl_deep_report(devinfo, intmask, true);
 		apple_radio_sleep_endpoint_resumed(dev, 0);
 		brcmf_pcie_l1_hold_sync(devinfo);
